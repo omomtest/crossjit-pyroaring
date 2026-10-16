@@ -2,6 +2,8 @@
 
 import os
 import platform
+import sysconfig
+from pathlib import Path
 from distutils.sysconfig import get_config_vars
 
 from setuptools import setup
@@ -60,11 +62,26 @@ else:
     ext_compile_args = c_compile_args + ['-std=c++11']
     c_compile_args = c_compile_args + ['-std=c11']
 
+crossjit_include = []
+crossjit_header = Path(sysconfig.get_path('include')) / 'cpython' / 'jit.h'
+if crossjit_header.exists() and 'PYJIT_PROVIDER_ABI_VERSION' in crossjit_header.read_text():
+    from crossjit_generator.execution import (
+        ExecutionLimits, Primitive, ScalarLoop, ScalarType, generate_execution_header,
+    )
+    crossjit_directory = Path('build/crossjit')
+    crossjit_directory.mkdir(parents=True, exist_ok=True)
+    crossjit_loops = (ScalarLoop('u32', ScalarType('unsigned', 32),
+                                (Primitive('ADD', 0, 'left + right'),)),)
+    (crossjit_directory / 'generated_crossjit_execution.h').write_text(
+        generate_execution_header(ExecutionLimits(), crossjit_loops))
+    crossjit_include.append(str(crossjit_directory.resolve()))
+
 pyroaring_module = Extension(
     'pyroaring',
     sources=[os.path.join(PKG_DIR, 'pyroaring.pyx')],
     extra_compile_args=ext_compile_args,
     language='c++',
+    include_dirs=crossjit_include,
 )
 
 # roaring.c is compiled as a separate static library because it must be compiled
