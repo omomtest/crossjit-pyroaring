@@ -5,23 +5,18 @@
 typedef roaring_bitmap_t *(*CrossjitBitmap)(PyObject *);
 typedef PyObject *(*CrossjitWrap)(roaring_bitmap_t *);
 
-#if defined(PYJIT_PROVIDER_ABI_VERSION) && PYJIT_PROVIDER_ABI_VERSION == 4u && !defined(Py_GIL_DISABLED)
+#if defined(PYJIT_PROVIDER_ABI_VERSION) && PYJIT_PROVIDER_ABI_VERSION >= 8u && !defined(Py_GIL_DISABLED)
 #include "generated_crossjit_execution.h"
 
 static PyTypeObject *crossjit_type;
 static CrossjitBitmap crossjit_bitmap;
 static CrossjitWrap crossjit_wrap;
-static const int crossjit_operations[] = {
-    NB_OR,
-    NB_AND,
-    NB_XOR,
-};
 static roaring_bitmap_t *(*const crossjit_native[])(const roaring_bitmap_t *, const roaring_bitmap_t *) = {
     roaring_bitmap_or,
     roaring_bitmap_and,
     roaring_bitmap_xor,
 };
-static const size_t crossjit_operation_count = sizeof(crossjit_operations) / sizeof(*crossjit_operations);
+static const size_t crossjit_operation_count = sizeof(crossjit_native) / sizeof(*crossjit_native);
 
 struct PyJitGuardPlan {
     uint8_t count;
@@ -40,39 +35,6 @@ typedef struct {
     const PyJitExecPlan *plan;
     roaring_bitmap_t *values[CJ_MAX_SLOTS];
 } CrossjitContext;
-
-static PyJitResult crossjit_recognize(const PyJitRecognizeRequest *request, PyJitRecognition *result) {
-    if (request->kind != PYJIT_OPERATION_BINARY || request->operand_count != 2 ||
-        request->result_count != 1 || request->has_keywords)
-        return PYJIT_RESULT_MISS;
-    for (uint8_t i = 0; i < 2; i++) {
-        if (PyJit_ValueGetExactType(request->operands[i]) != crossjit_type)
-            return PYJIT_RESULT_MISS;
-    }
-    for (size_t i = 0; i < crossjit_operation_count; i++) {
-        if (request->operation == crossjit_operations[i]) {
-            result->semantic_id = i + 1;
-            return PYJIT_RESULT_HIT;
-        }
-    }
-    return PYJIT_RESULT_MISS;
-}
-
-static PyJitResult crossjit_project(const PyJitRecognizeRequest *request,
-    const PyJitRecognition *recognition, PyJitSemanticSummary *summary) {
-    (void)request;
-    if (!recognition->semantic_id || recognition->semantic_id > crossjit_operation_count)
-        return PYJIT_RESULT_MISS;
-    memset(summary, 0, sizeof(*summary));
-    summary->struct_size = sizeof(*summary);
-    summary->mutation = PYJIT_MUTATION_NONE;
-    summary->result_alias = PYJIT_ALIAS_FRESH;
-    summary->materialization = PYJIT_MATERIALIZATION_VIRTUALIZABLE;
-    summary->replayability = PYJIT_REPLAYABLE;
-    summary->may_raise = 1;
-    summary->exact_result_type = crossjit_type;
-    return PYJIT_RESULT_HIT;
-}
 
 static int crossjit_slot(const PyJitRegionView *region, uint8_t nodes, const PyJitValueRef *value) {
     uint32_t id = PyJit_ValueGetId(value);
@@ -215,10 +177,6 @@ static PyJitResult crossjit_check(uint8_t count, PyObject *const *inputs, Py_ssi
     return PYJIT_RESULT_HIT;
 }
 
-static PyJitResult crossjit_run_guards(PyJitGuardPlan *plan, PyObject *const *inputs, Py_ssize_t count) {
-    return crossjit_check(plan->count, inputs, count);
-}
-
 static void crossjit_release(void *opaque, uint32_t mask) {
     CrossjitContext *context = (CrossjitContext *)opaque;
     uint8_t end = context->plan->count + context->plan->execution.stage_count;
@@ -268,6 +226,24 @@ static PyJitResult crossjit_run_region(PyJitExecPlan *plan, PyObject *const *inp
     return PYJIT_RESULT_HIT;
 }
 
+static PyJitResult crossjit_execute(PyJitExecPlan *plan, const PyJitExecRequest *req) {
+    if (!req || req->struct_size < sizeof(*req))
+        return PYJIT_RESULT_MISS;
+    if (req->mode == PYJIT_EXEC_GUARDS_ONLY)
+        return req->guards ? crossjit_check(req->guards->count, req->inputs, req->input_count) : PYJIT_RESULT_MISS;
+    if (req->mode != PYJIT_EXEC_STRAIGHT_LINE || !plan || !req->result)
+        return PYJIT_RESULT_MISS;
+    *req->result = NULL;
+    if (req->guards) {
+        if (!req->guard_status)
+            return PYJIT_RESULT_MISS;
+        *req->guard_status = crossjit_check(req->guards->count, req->inputs, req->input_count);
+        if (*req->guard_status != PYJIT_RESULT_HIT)
+            return *req->guard_status;
+    }
+    return crossjit_run_region(plan, req->inputs, req->input_count, req->result);
+}
+
 static void crossjit_destroy_contract(void *contract) {
     PyMem_Free(contract);
 }
@@ -278,8 +254,10 @@ static void crossjit_destroy_execution(PyJitExecPlan *plan) {
     PyMem_Free(plan);
 }
 
+#include "generated_pyroaring_abi.h"
+
 static int crossjit_register(PyTypeObject *type, CrossjitBitmap bitmap, CrossjitWrap wrap) {
-    static PyJitProviderKey keys[sizeof(crossjit_operations) / sizeof(*crossjit_operations)];
+    static PyJitProviderKey keys[PYROARING_CJ_KEY_COUNT];
     static PyJitProviderSpec spec = {};
     if (PyInterpreterState_GetID(PyInterpreterState_Get()) != 0)
         return 0;
@@ -288,27 +266,8 @@ static int crossjit_register(PyTypeObject *type, CrossjitBitmap bitmap, Crossjit
     crossjit_type = (PyTypeObject *)Py_NewRef((PyObject *)type);
     crossjit_bitmap = bitmap;
     crossjit_wrap = wrap;
-    for (size_t i = 0; i < crossjit_operation_count; i++) {
-        keys[i].kind = PYJIT_KEY_BINARY;
-        keys[i].operation = crossjit_operations[i];
-        keys[i].left_type = type;
-        keys[i].right_type = type;
-    }
-    spec.abi_version = PYJIT_PROVIDER_ABI_VERSION;
-    spec.struct_size = sizeof(spec);
-    spec.name = "pyroaring";
-    spec.keys = keys;
-    spec.key_count = crossjit_operation_count;
-    spec.recognize = crossjit_recognize;
-    spec.project_semantics = crossjit_project;
-    spec.prepare_region = crossjit_prepare;
-    spec.lower_guards = crossjit_lower_guards;
-    spec.lower_region = crossjit_lower_region;
-    spec.run_guards = crossjit_run_guards;
-    spec.run_region = crossjit_run_region;
-    spec.destroy_contract = crossjit_destroy_contract;
-    spec.destroy_guard_plan = crossjit_destroy_guards;
-    spec.destroy_exec_plan = crossjit_destroy_execution;
+    size_t key_count = pyroaring_cj_fill_provider_keys(keys);
+    pyroaring_cj_build_provider_spec(&spec, keys, key_count);
     if (PyJit_RegisterProvider(&spec) < 0) {
         PyObject *error = PyErr_GetRaisedException();
         if (PyJit_UnregisterProvider(&spec) < 0)

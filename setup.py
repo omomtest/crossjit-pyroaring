@@ -65,6 +65,13 @@ else:
 crossjit_include = []
 crossjit_header = Path(sysconfig.get_path('include')) / 'cpython' / 'jit.h'
 if crossjit_header.exists() and 'PYJIT_PROVIDER_ABI_VERSION' in crossjit_header.read_text():
+    from crossjit_generator.abi import (
+        OperationSpec,
+        ProviderAbiSpec,
+        ProviderCallbacks,
+        SemanticSummarySpec,
+        generate_provider_abi_header,
+    )
     from crossjit_generator.execution import (
         ExecutionLimits, Primitive, ScalarLoop, ScalarType, generate_execution_header,
     )
@@ -74,6 +81,38 @@ if crossjit_header.exists() and 'PYJIT_PROVIDER_ABI_VERSION' in crossjit_header.
                                 (Primitive('ADD', 0, 'left + right'),)),)
     (crossjit_directory / 'generated_crossjit_execution.h').write_text(
         generate_execution_header(ExecutionLimits(), crossjit_loops))
+    bitmap_summary = SemanticSummarySpec(
+        mutation='none',
+        result_alias='fresh',
+        materialization='virtualizable',
+        replayability='replayable',
+        may_raise=True,
+        exact_result_type_expr='crossjit_type',
+    )
+    pyroaring_abi = ProviderAbiSpec(
+        prefix='pyroaring_cj',
+        provider_name='pyroaring',
+        abi_version=8,
+        operations=(
+            OperationSpec('bit_or', 'binary', 'NB_OR', 'crossjit_type', 'crossjit_type',
+                          semantic_id=1, summary=bitmap_summary),
+            OperationSpec('bit_and', 'binary', 'NB_AND', 'crossjit_type', 'crossjit_type',
+                          semantic_id=2, summary=bitmap_summary),
+            OperationSpec('bit_xor', 'binary', 'NB_XOR', 'crossjit_type', 'crossjit_type',
+                          semantic_id=3, summary=bitmap_summary),
+        ),
+        callbacks=ProviderCallbacks(
+            prepare_region='crossjit_prepare',
+            lower_guards='crossjit_lower_guards',
+            lower_region='crossjit_lower_region',
+            execute='crossjit_execute',
+            destroy_contract='crossjit_destroy_contract',
+            destroy_guard_plan='crossjit_destroy_guards',
+            destroy_exec_plan='crossjit_destroy_execution',
+        ),
+    )
+    (crossjit_directory / 'generated_pyroaring_abi.h').write_text(
+        generate_provider_abi_header(pyroaring_abi))
     crossjit_include.append(str(crossjit_directory.resolve()))
 
 pyroaring_module = Extension(
